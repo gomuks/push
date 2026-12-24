@@ -21,7 +21,8 @@ import (
 	"context"
 	_ "embed"
 	"encoding/base64"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -29,7 +30,6 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
-	"strings"
 	"syscall"
 	"time"
 
@@ -39,35 +39,63 @@ import (
 	"github.com/rs/zerolog/hlog"
 	"go.mau.fi/util/exerrors"
 	"go.mau.fi/util/exhttp"
-	"go.mau.fi/util/exmaps"
 	"go.mau.fi/util/exzerolog"
-	"go.mau.fi/util/ptr"
 	"go.mau.fi/util/requestlog"
 	"go.mau.fi/zeroconfig"
 	"google.golang.org/api/option"
 )
 
-var fcmPackageName = os.Getenv("FCM_PACKAGE_NAME")
-var fcmPackageNameWhitelist = exmaps.NewSetWithItems(strings.Split(os.Getenv("FCM_PACKAGE_NAME_WHITELIST"), ","))
-var fcmClient *messaging.Client
+var defaultFCMPackageName = os.Getenv("FCM_PACKAGE_NAME")
+var fcmClients = make(map[string]*messaging.Client)
+
+type CredentialItem struct {
+	AppIDs      []string       `json:"app_ids"`
+	Credentials jsontext.Value `json:"credentials"`
+}
+
+func readConfig(ctx context.Context) error {
+	f, err := os.Open(os.Getenv("PUSH_CREDENTIALS_FILE"))
+	if err != nil {
+		return fmt.Errorf("failed to open credentials file: %w", err)
+	}
+	defer func() {
+		_ = f.Close()
+	}()
+	var creds []CredentialItem
+	if err = json.UnmarshalRead(f, &creds); err != nil {
+		return fmt.Errorf("failed to decode credentials: %w", err)
+	}
+	for _, cred := range creds {
+		app, err := firebase.NewApp(ctx, nil, option.WithAuthCredentialsJSON(option.ServiceAccount, cred.Credentials))
+		if err != nil {
+			return fmt.Errorf("failed to create firebase app for credentials: %w", err)
+		}
+		fcmClient, err := app.Messaging(ctx)
+		if err != nil {
+			return fmt.Errorf("failed to create FCM client for credentials: %w", err)
+		}
+		for _, appID := range cred.AppIDs {
+			fcmClients[appID] = fcmClient
+		}
+	}
+	return nil
+}
 
 func main() {
 	log := exerrors.Must((&zeroconfig.Config{
 		Writers: []zeroconfig.WriterConfig{{
 			Type:     zeroconfig.WriterTypeStdout,
 			Format:   zeroconfig.LogFormatPrettyColored,
-			MinLevel: ptr.Ptr(zerolog.InfoLevel),
+			MinLevel: new(zerolog.InfoLevel),
 		}, {
-			Type:   zeroconfig.WriterTypeFile,
-			Format: zeroconfig.LogFormatJSON,
-			FileConfig: zeroconfig.FileConfig{
-				Filename:   "/var/log/gomuks-push.log",
-				MaxSize:    100,
-				MaxAge:     7,
-				MaxBackups: 10,
-			},
+			Type:       zeroconfig.WriterTypeFile,
+			Format:     zeroconfig.LogFormatJSON,
+			Filename:   "/var/log/gomuks-push.log",
+			MaxSize:    100,
+			MaxAge:     7,
+			MaxBackups: 10,
 		}},
-		MinLevel: ptr.Ptr(zerolog.TraceLevel),
+		MinLevel: new(zerolog.TraceLevel),
 	}).Compile())
 	exzerolog.SetupDefaults(log)
 	mux := http.NewServeMux()
@@ -85,8 +113,7 @@ func main() {
 	server.Protocols.SetHTTP1(true)
 	server.Protocols.SetUnencryptedHTTP2(true)
 	ctx := log.WithContext(context.Background())
-	app := exerrors.Must(firebase.NewApp(ctx, nil, option.WithAuthCredentialsFile(option.ServiceAccount, os.Getenv("FCM_CREDENTIALS_FILE"))))
-	fcmClient = exerrors.Must(app.Messaging(ctx))
+	exerrors.PanicIfNotNil(readConfig(ctx))
 	go func() {
 		c := make(chan os.Signal, 1)
 		signal.Notify(c, os.Interrupt, syscall.SIGTERM)
@@ -119,15 +146,13 @@ type PushRequest struct {
 	AppID        string `json:"app_id,omitempty"`
 }
 
-func (pr *PushRequest) ToFCM() (*messaging.Message, int) {
-	appID := fcmPackageName
-	if pr.AppID != "" {
-		if !fcmPackageNameWhitelist.Has(pr.AppID) {
-			return nil, http.StatusForbidden
-		}
-		appID = pr.AppID
+func (pr *PushRequest) ToFCM() (*messaging.Client, *messaging.Message, int) {
+	appID := cmp.Or(pr.AppID, defaultFCMPackageName)
+	client, hasClient := fcmClients[appID]
+	if !hasClient {
+		return nil, nil, http.StatusForbidden
 	}
-	return &messaging.Message{
+	return client, &messaging.Message{
 		Data: map[string]string{
 			"payload": base64.StdEncoding.EncodeToString(pr.Payload),
 		},
@@ -157,16 +182,16 @@ func handlePushProxy(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
 	} else if r.ContentLength > maxRequestLength {
 		w.WriteHeader(http.StatusRequestEntityTooLarge)
-	} else if err := json.NewDecoder(io.LimitReader(r.Body, maxRequestLength)).Decode(&req); err != nil {
+	} else if err := json.UnmarshalRead(io.LimitReader(r.Body, maxRequestLength), &req); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 	} else if base64.StdEncoding.EncodedLen(len(req.Payload)) > maxPayloadLength {
 		w.WriteHeader(http.StatusRequestEntityTooLarge)
 	} else if len(req.Owner) == 0 || len(req.Owner) > 255 || len(req.Token) > 200 || len(req.Fid) > 200 ||
 		(req.Fid != "" && req.Token != "") || (req.Fid == "" && req.Token == "") {
 		w.WriteHeader(http.StatusBadRequest)
-	} else if payload, stat := req.ToFCM(); stat != 0 {
+	} else if client, payload, stat := req.ToFCM(); stat != 0 {
 		w.WriteHeader(stat)
-	} else if resp, err := fcmClient.Send(r.Context(), payload); err != nil {
+	} else if resp, err := client.Send(r.Context(), payload); err != nil {
 		hlog.FromRequest(r).
 			Err(err).
 			Str("push_token", req.Token).
