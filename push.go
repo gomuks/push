@@ -1,4 +1,4 @@
-// gomuks/push - An FCM push gateway for gomuks android.
+// gomuks/push - A push gateway for gomuks android and iOS.
 // Copyright (C) 2024-2026 Tulir Asokan
 //
 // This program is free software: you can redistribute it and/or modify
@@ -48,7 +48,15 @@ import (
 var defaultFCMPackageName = os.Getenv("FCM_PACKAGE_NAME")
 var fcmClients = make(map[string]*messaging.Client)
 
+type CredentialType string
+
+const (
+	CredentialTypeFCM  CredentialType = "fcm"
+	CredentialTypeAPNs CredentialType = "apns"
+)
+
 type CredentialItem struct {
+	Type        CredentialType `json:"type"`
 	AppIDs      []string       `json:"app_ids"`
 	Credentials jsontext.Value `json:"credentials"`
 }
@@ -66,17 +74,47 @@ func readConfig(ctx context.Context) error {
 		return fmt.Errorf("failed to decode credentials: %w", err)
 	}
 	for _, cred := range creds {
-		app, err := firebase.NewApp(ctx, nil, option.WithAuthCredentialsJSON(option.ServiceAccount, cred.Credentials))
+		switch cred.Type {
+		case CredentialTypeFCM, "":
+			err = addFCMClient(ctx, &cred)
+		case CredentialTypeAPNs:
+			err = addAPNsClient(&cred)
+		default:
+			err = fmt.Errorf("unknown credential type %q", cred.Type)
+		}
 		if err != nil {
-			return fmt.Errorf("failed to create firebase app for credentials: %w", err)
+			return err
 		}
-		fcmClient, err := app.Messaging(ctx)
-		if err != nil {
-			return fmt.Errorf("failed to create FCM client for credentials: %w", err)
-		}
-		for _, appID := range cred.AppIDs {
-			fcmClients[appID] = fcmClient
-		}
+	}
+	return nil
+}
+
+func addFCMClient(ctx context.Context, cred *CredentialItem) error {
+	app, err := firebase.NewApp(ctx, nil, option.WithAuthCredentialsJSON(option.ServiceAccount, cred.Credentials))
+	if err != nil {
+		return fmt.Errorf("failed to create firebase app for credentials: %w", err)
+	}
+	fcmClient, err := app.Messaging(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to create FCM client for credentials: %w", err)
+	}
+	for _, appID := range cred.AppIDs {
+		fcmClients[appID] = fcmClient
+	}
+	return nil
+}
+
+func addAPNsClient(cred *CredentialItem) error {
+	var apnsCreds APNsCredentials
+	if err := json.Unmarshal(cred.Credentials, &apnsCreds); err != nil {
+		return fmt.Errorf("failed to decode APNs credentials: %w", err)
+	}
+	apnsClient, err := NewAPNsClient(&apnsCreds)
+	if err != nil {
+		return fmt.Errorf("failed to create APNs client for credentials: %w", err)
+	}
+	for _, appID := range cred.AppIDs {
+		apnsClients[appID] = apnsClient
 	}
 	return nil
 }
@@ -99,7 +137,8 @@ func main() {
 	}).Compile())
 	exzerolog.SetupDefaults(log)
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /_gomuks/push/fcm", handlePushProxy)
+	mux.HandleFunc("POST /_gomuks/push/fcm", handleFCMPush)
+	mux.HandleFunc("POST /_gomuks/push/apns", handleAPNsPush)
 	mux.HandleFunc("GET /{$}", handleIndex)
 	server := http.Server{
 		Addr: fmt.Sprintf("%s:%s", os.Getenv("HOST"), cmp.Or(os.Getenv("PORT"), "8080")),
@@ -144,6 +183,10 @@ type PushRequest struct {
 	Payload      []byte `json:"payload"`
 	HighPriority bool   `json:"high_priority"`
 	AppID        string `json:"app_id,omitempty"`
+
+	// Only for APNs
+	Background bool `json:"background,omitzero"`
+	Sandbox    bool `json:"sandbox,omitzero"`
 }
 
 func (pr *PushRequest) ToFCM() (*messaging.Client, *messaging.Message, int) {
@@ -176,18 +219,28 @@ func (pr *PushRequest) GetPriority() string {
 const maxPayloadLength = 4000
 const maxRequestLength = 5 * 1024
 
-func handlePushProxy(w http.ResponseWriter, r *http.Request) {
+func readPushRequest(r *http.Request) (*PushRequest, int) {
 	var req PushRequest
-	if r.URL.Path != "/_gomuks/push/fcm" {
-		w.WriteHeader(http.StatusNotFound)
-	} else if r.ContentLength > maxRequestLength {
-		w.WriteHeader(http.StatusRequestEntityTooLarge)
+	if r.ContentLength > maxRequestLength {
+		return nil, http.StatusRequestEntityTooLarge
 	} else if err := json.UnmarshalRead(io.LimitReader(r.Body, maxRequestLength), &req); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
+		return nil, http.StatusBadRequest
 	} else if base64.StdEncoding.EncodedLen(len(req.Payload)) > maxPayloadLength {
-		w.WriteHeader(http.StatusRequestEntityTooLarge)
-	} else if len(req.Owner) == 0 || len(req.Owner) > 255 || len(req.Token) > 200 || len(req.Fid) > 200 ||
-		(req.Fid != "" && req.Token != "") || (req.Fid == "" && req.Token == "") {
+		return nil, http.StatusRequestEntityTooLarge
+	}
+	return &req, 0
+}
+
+func (pr *PushRequest) isValid() bool {
+	return len(pr.Owner) > 0 && len(pr.Owner) <= 255 && len(pr.Token) <= 200 && len(pr.Fid) <= 200 &&
+		(pr.Fid == "") != (pr.Token == "")
+}
+
+func handleFCMPush(w http.ResponseWriter, r *http.Request) {
+	req, status := readPushRequest(r)
+	if status != 0 {
+		w.WriteHeader(status)
+	} else if !req.isValid() {
 		w.WriteHeader(http.StatusBadRequest)
 	} else if client, payload, stat := req.ToFCM(); stat != 0 {
 		w.WriteHeader(stat)
