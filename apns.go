@@ -161,7 +161,9 @@ func (ae *APNsError) IsTokenInvalid() bool {
 
 func (pr *PushRequest) ToAPNs() *APNsPayload {
 	payload := &APNsPayload{Payload: pr.Payload}
-	if pr.Background {
+	if pr.VoIP {
+		return payload
+	} else if pr.Background {
 		payload.APS.ContentAvailable = 1
 		return payload
 	}
@@ -194,11 +196,19 @@ func (ac *APNsClient) Send(ctx context.Context, pr *PushRequest) (string, error)
 	}
 	req.Header.Set("Authorization", "bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Apns-Topic", pr.AppID)
-	if pr.Background {
+	switch {
+	case pr.VoIP:
+		req.Header.Set("Apns-Topic", pr.AppID+".voip")
+		req.Header.Set("Apns-Push-Type", "voip")
+	case pr.Background:
+		req.Header.Set("Apns-Topic", pr.AppID)
 		req.Header.Set("Apns-Push-Type", "background")
-	} else {
+	default:
+		req.Header.Set("Apns-Topic", pr.AppID)
 		req.Header.Set("Apns-Push-Type", "alert")
+	}
+	if pr.VoIP || pr.Expiration != 0 {
+		req.Header.Set("Apns-Expiration", strconv.FormatInt(pr.Expiration, 10))
 	}
 	if pr.HighPriority && !pr.Background {
 		req.Header.Set("Apns-Priority", "10")
@@ -246,6 +256,8 @@ func handleAPNsPush(w http.ResponseWriter, r *http.Request) {
 		Str("owner", req.Owner).
 		Bool("sandbox", req.Sandbox).
 		Bool("background", req.Background).
+		Bool("voip", req.VoIP).
+		Int64("expiration", req.Expiration).
 		Logger()
 	if err != nil {
 		log.Err(err).Msg("Failed to send APNs request")

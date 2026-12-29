@@ -183,10 +183,12 @@ type PushRequest struct {
 	Payload      []byte `json:"payload"`
 	HighPriority bool   `json:"high_priority"`
 	AppID        string `json:"app_id,omitempty"`
+	Expiration   int64  `json:"expiration,omitzero"`
 
 	// Only for APNs
 	Background bool `json:"background,omitzero"`
 	Sandbox    bool `json:"sandbox,omitzero"`
+	VoIP       bool `json:"voip,omitzero"`
 }
 
 func (pr *PushRequest) ToFCM() (*messaging.Client, *messaging.Message, int) {
@@ -202,6 +204,7 @@ func (pr *PushRequest) ToFCM() (*messaging.Client, *messaging.Message, int) {
 		Android: &messaging.AndroidConfig{
 			RestrictedPackageName: appID,
 			Priority:              pr.GetPriority(),
+			TTL:                   pr.GetTTL(),
 		},
 		//lint:ignore SA1019 push tokens are still in use
 		Token: pr.Token,
@@ -214,6 +217,17 @@ func (pr *PushRequest) GetPriority() string {
 		return "high"
 	}
 	return "normal"
+}
+
+func (pr *PushRequest) GetTTL() *time.Duration {
+	if pr.Expiration == 0 {
+		if pr.VoIP {
+			return new(time.Duration(0))
+		}
+		return nil
+	}
+	ttl := max(time.Until(time.Unix(pr.Expiration, 0)), 0)
+	return &ttl
 }
 
 const maxPayloadLength = 4000
@@ -233,7 +247,8 @@ func readPushRequest(r *http.Request) (*PushRequest, int) {
 
 func (pr *PushRequest) isValid() bool {
 	return len(pr.Owner) > 0 && len(pr.Owner) <= 255 && len(pr.Token) <= 200 && len(pr.Fid) <= 200 &&
-		(pr.Fid == "") != (pr.Token == "")
+		(pr.Fid == "") != (pr.Token == "") &&
+		(pr.Expiration == 0 || (pr.Expiration >= time.Now().Unix() && pr.Expiration < time.Now().Add(1*time.Hour).Unix()))
 }
 
 func handleFCMPush(w http.ResponseWriter, r *http.Request) {
@@ -251,6 +266,7 @@ func handleFCMPush(w http.ResponseWriter, r *http.Request) {
 			Str("installation_id", req.Fid).
 			Str("app_id", payload.Android.RestrictedPackageName).
 			Str("owner", req.Owner).
+			Int64("expiration", req.Expiration).
 			Msg("Failed to send FCM request")
 		if messaging.IsSenderIDMismatch(err) || messaging.IsUnregistered(err) {
 			w.WriteHeader(http.StatusNotFound)
@@ -269,6 +285,7 @@ func handleFCMPush(w http.ResponseWriter, r *http.Request) {
 			Str("message_id", resp).
 			Str("app_id", payload.Android.RestrictedPackageName).
 			Str("owner", req.Owner).
+			Int64("expiration", req.Expiration).
 			Msg("Sent FCM request")
 		w.Header().Set("Content-Length", strconv.Itoa(len(resp)))
 		w.WriteHeader(http.StatusOK)
